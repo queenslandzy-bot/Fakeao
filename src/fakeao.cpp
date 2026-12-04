@@ -12,7 +12,6 @@
 #include <cstring>
 #include <fstream>
 #include <string>
-#include "dobby.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "fakeao", __VA_ARGS__)
 #define API extern "C" __attribute__((visibility("default")))
@@ -158,15 +157,7 @@ EGLBoolean hook_swap(EGLDisplay d, EGLSurface s) {
 
 // ================= API untuk Lua (ffi) =================
 
-API int fakeao_install() {
-  if (installed) return 1;
-  void* addr = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
-  if (!addr) { LOG("eglSwapBuffers not found"); return 0; }
-  int r = DobbyHook(addr, (dobby_dummy_func_t)hook_swap, (dobby_dummy_func_t*)&orig_swap);
-  installed = (r == 0);
-  LOG("hook result=%d", r);
-  return installed ? 1 : 0;
-}
+API int fakeao_install() { return 1; }
 
 API void fakeao_render() { render(nullptr, nullptr); }  // mode tanpa hook
 API void fakeao_set_enabled(int v)     { g_enabled = v; }
