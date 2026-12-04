@@ -1,204 +1,238 @@
-// fakeao: vignette + tint overlay (fake AO) untuk GLES2, arm64.
-// Dua mode:
-//   1) fakeao_install()  -> hook eglSwapBuffers pakai Dobby
-//   2) fakeao_render()   -> dipanggil manual dari Lua tiap frame (tanpa hook)
-#include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <EGL/egl.h>
 #include <android/log.h>
-#include <dlfcn.h>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <string>
+#include <cmath>
 
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "fakeao", __VA_ARGS__)
-#define API extern "C" __attribute__((visibility("default")))
+#define EXPORT __attribute__((visibility("default")))
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "FakeAO", __VA_ARGS__)
 
-namespace {
+static GLuint g_prog = 0;
+static GLuint g_tex = 0;
+static GLuint g_vbo = 0;
+static int g_texW = 0, g_texH = 0;
 
-std::atomic<int>   g_enabled{1};
-std::atomic<float> g_intensity{0.55f};
-std::atomic<float> g_radius{0.35f};
-std::atomic<float> g_tr{0.95f}, g_tg{0.88f}, g_tb{0.80f};
-std::atomic<float> g_tamt{0.06f};
+static bool g_enabled = true;
+static float g_intensity = 0.85f;
+static float g_radius = 2.5f;
+static float g_contrast = 1.15f;
+static float g_desat = 0.28f;
+static float g_sharp = 0.35f;
+static float g_tintR = 0.94f;
+static float g_tintG = 0.97f;
+static float g_tintB = 1.03f;
 
-struct {
-  EGLContext ctx = EGL_NO_CONTEXT;
-  GLuint prog = 0;
-  GLint uInt = -1, uRad = -1, uAspect = -1, uTint = -1, uTamt = -1;
-} gl;
+static const char* VS_SRC = R"(
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+)";
 
-const char* VS =
-  "attribute vec2 p; varying vec2 uv;"
-  "void main(){ uv = p*0.5+0.5; gl_Position = vec4(p,0.0,1.0); }";
+static const char* FS_SRC = R"(
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+uniform float u_int;
+uniform float u_rad;
+uniform float u_contrast;
+uniform float u_desat;
+uniform float u_sharp;
+uniform vec3 u_tint;
 
-const char* FS =
-  "precision mediump float;"
-  "varying vec2 uv;"
-  "uniform float u_int; uniform float u_rad; uniform float u_aspect;"
-  "uniform vec3 u_tint; uniform float u_tamt;"
-  "void main(){"
-  "  vec2 d = uv - 0.5; d.x *= u_aspect;"
-  "  float r = length(d) / (0.5*sqrt(u_aspect*u_aspect+1.0));"
-  "  float vig = smoothstep(u_rad, 1.0, r) * u_int;"
-  "  float keep = (1.0-u_tamt) * (1.0-vig);"
-  "  float a = 1.0 - keep;"
-  "  vec3 col = u_tint * u_tamt * (1.0-vig) / max(a, 0.0001);"
-  "  gl_FragColor = vec4(col, a);"
-  "}";
-
-GLuint compile(GLenum type, const char* src) {
-  GLuint s = glCreateShader(type);
-  glShaderSource(s, 1, &src, nullptr);
-  glCompileShader(s);
-  GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-  if (!ok) { char buf[512]; glGetShaderInfoLog(s, 512, nullptr, buf); LOG("shader: %s", buf); glDeleteShader(s); return 0; }
-  return s;
+float getLuma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-GLuint build() {
-  GLuint vs = compile(GL_VERTEX_SHADER, VS), fs = compile(GL_FRAGMENT_SHADER, FS);
-  if (!vs || !fs) return 0;
-  GLuint p = glCreateProgram();
-  glAttachShader(p, vs); glAttachShader(p, fs);
-  glBindAttribLocation(p, 0, "p");
-  glLinkProgram(p);
-  glDeleteShader(vs); glDeleteShader(fs);
-  GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
-  if (!ok) { LOG("link failed"); glDeleteProgram(p); return 0; }
-  gl.uInt = glGetUniformLocation(p, "u_int");
-  gl.uRad = glGetUniformLocation(p, "u_rad");
-  gl.uAspect = glGetUniformLocation(p, "u_aspect");
-  gl.uTint = glGetUniformLocation(p, "u_tint");
-  gl.uTamt = glGetUniformLocation(p, "u_tamt");
-  return p;
+void main() {
+    vec3 base = texture2D(u_tex, v_uv).rgb;
+
+    // 1. Sharpening ringan (1 piksel sekitar)
+    vec3 sN = texture2D(u_tex, v_uv + vec2(0.0, u_texel.y)).rgb;
+    vec3 sS = texture2D(u_tex, v_uv - vec2(0.0, u_texel.y)).rgb;
+    vec3 sE = texture2D(u_tex, v_uv + vec2(u_texel.x, 0.0)).rgb;
+    vec3 sW = texture2D(u_tex, v_uv - vec2(u_texel.x, 0.0)).rgb;
+    vec3 blur1 = (sN + sS + sE + sW) * 0.25;
+    vec3 sharpCol = base + (base - blur1) * u_sharp;
+
+    // 2. Fake AO (sampling sesuai radius)
+    float lumaC = getLuma(base);
+    vec2 off = u_texel * u_rad;
+    float l1 = getLuma(texture2D(u_tex, v_uv + vec2(off.x, 0.0)).rgb);
+    float l2 = getLuma(texture2D(u_tex, v_uv - vec2(off.x, 0.0)).rgb);
+    float l3 = getLuma(texture2D(u_tex, v_uv + vec2(0.0, off.y)).rgb);
+    float l4 = getLuma(texture2D(u_tex, v_uv - vec2(0.0, off.y)).rgb);
+
+    float avgLuma = (l1 + l2 + l3 + l4) * 0.25;
+    float diff = max(0.0, avgLuma - lumaC);
+    float ao = clamp(1.0 - (diff * u_int * 6.5), 0.35, 1.0);
+
+    vec3 col = sharpCol * ao;
+
+    // 3. Color Grading (Desaturasi, Kontras, & Tint)
+    float gray = getLuma(col);
+    col = mix(col, vec3(gray), u_desat);
+    col = (col - 0.5) * u_contrast + 0.5;
+    col *= u_tint;
+
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+)";
+
+static GLuint compileShader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetShaderInfoLog(s, 512, nullptr, log);
+        LOGI("Shader error: %s", log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
 }
 
-void render(EGLDisplay dpy, EGLSurface surf) {
-  if (!g_enabled.load()) return;
-  EGLContext c = eglGetCurrentContext();
-  if (c == EGL_NO_CONTEXT) return;
-  if (!dpy) dpy = eglGetCurrentDisplay();
-  if (!surf) surf = eglGetCurrentSurface(EGL_DRAW);
+extern "C" {
 
-  if (c != gl.ctx) { gl.ctx = c; gl.prog = build(); }
-  if (!gl.prog) return;
+EXPORT int fakeao_install() {
+    if (g_prog != 0) return 1;
+    GLuint vs = compileShader(GL_VERTEX_SHADER, VS_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, FS_SRC);
+    if (!vs || !fs) return 0;
 
-  EGLint w = 0, h = 0;
-  eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
-  eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
-  if (w <= 0 || h <= 0) return;
+    g_prog = glCreateProgram();
+    glAttachShader(g_prog, vs);
+    glAttachShader(g_prog, fs);
+    glBindAttribLocation(g_prog, 0, "a_pos");
+    glLinkProgram(g_prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
 
-  // --- simpan state ---
-  GLint prog, abuf, fbo, vp[4], attr0;
-  GLint bsrc, bdst, bsrcA, bdstA;
-  GLboolean cm[4];
-  GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
-            cull = glIsEnabled(GL_CULL_FACE), scis = glIsEnabled(GL_SCISSOR_TEST),
-            sten = glIsEnabled(GL_STENCIL_TEST);
-  glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
-  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
-  glGetIntegerv(GL_VIEWPORT, vp);
-  glGetIntegerv(GL_BLEND_SRC_RGB, &bsrc);
-  glGetIntegerv(GL_BLEND_DST_RGB, &bdst);
-  glGetIntegerv(GL_BLEND_SRC_ALPHA, &bsrcA);
-  glGetIntegerv(GL_BLEND_DST_ALPHA, &bdstA);
-  glGetBooleanv(GL_COLOR_WRITEMASK, cm);
-  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attr0);
+    GLint ok = 0;
+    glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(g_prog);
+        g_prog = 0;
+        return 0;
+    }
 
-  // --- gambar ---
-  static const float quad[] = {-1,-1, 1,-1, -1,1, 1,1};
-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  glViewport(0, 0, w, h);
-  glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
-  glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
-  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  glEnable(GL_BLEND);
-  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-  glUseProgram(gl.prog);
-  glUniform1f(gl.uInt, g_intensity.load());
-  glUniform1f(gl.uRad, g_radius.load());
-  glUniform1f(gl.uAspect, (float)w / (float)h);
-  glUniform3f(gl.uTint, g_tr.load(), g_tg.load(), g_tb.load());
-  glUniform1f(gl.uTamt, g_tamt.load());
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const float quad[] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
+    glGenBuffers(1, &g_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
 
-  // --- restore state ---
-  if (!attr0) glDisableVertexAttribArray(0);
-  glBindBuffer(GL_ARRAY_BUFFER, abuf);
-  glUseProgram(prog);
-  glBlendFuncSeparate(bsrc, bdst, bsrcA, bdstA);
-  glColorMask(cm[0], cm[1], cm[2], cm[3]);
-  if (!blend) glDisable(GL_BLEND);
-  if (depth) glEnable(GL_DEPTH_TEST);
-  if (cull) glEnable(GL_CULL_FACE);
-  if (scis) glEnable(GL_SCISSOR_TEST);
-  if (sten) glEnable(GL_STENCIL_TEST);
-  glViewport(vp[0], vp[1], vp[2], vp[3]);
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenTextures(1, &g_tex);
+    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    return 1;
 }
 
-typedef EGLBoolean (*swap_t)(EGLDisplay, EGLSurface);
-swap_t orig_swap = nullptr;
-bool installed = false;
+EXPORT void fakeao_render() {
+    if (!g_enabled) return;
+    if (g_prog == 0 && !fakeao_install()) return;
 
-EGLBoolean hook_swap(EGLDisplay d, EGLSurface s) {
-  render(d, s);
-  return orig_swap(d, s);
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
+    if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return;
+
+    EGLint w = 0, h = 0;
+    eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
+    eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
+    if (w <= 0 || h <= 0) return;
+
+    GLint prevProg = 0, prevTex = 0, prevVbo = 0;
+    GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVbo);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_tex);
+    if (g_texW != w || g_texH != h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        g_texW = w;
+        g_texH = h;
+    }
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, w, h);
+
+    glUseProgram(g_prog);
+    glUniform1i(glGetUniformLocation(g_prog, "u_tex"), 0);
+    glUniform2f(glGetUniformLocation(g_prog, "u_texel"), 1.0f / (float)w, 1.0f / (float)h);
+    glUniform1f(glGetUniformLocation(g_prog, "u_int"), g_intensity);
+    glUniform1f(glGetUniformLocation(g_prog, "u_rad"), g_radius);
+    glUniform1f(glGetUniformLocation(g_prog, "u_contrast"), g_contrast);
+    glUniform1f(glGetUniformLocation(g_prog, "u_desat"), g_desat);
+    glUniform1f(glGetUniformLocation(g_prog, "u_sharp"), g_sharp);
+    glUniform3f(glGetUniformLocation(g_prog, "u_tint"), g_tintR, g_tintG, g_tintB);
+
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, prevVbo);
+    glBindTexture(GL_TEXTURE_2D, prevTex);
+    glUseProgram(prevProg);
+    if (prevBlend) glEnable(GL_BLEND);
+    if (prevDepth) glEnable(GL_DEPTH_TEST);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
 }
 
-} // namespace
-
-// ================= API untuk Lua (ffi) =================
-
-API int fakeao_install() { return 1; }
-
-API void fakeao_render() { render(nullptr, nullptr); }  // mode tanpa hook
-API void fakeao_set_enabled(int v)     { g_enabled = v; }
-API void fakeao_set_intensity(float v) { g_intensity = v; }
-API void fakeao_set_radius(float v)    { g_radius = v; }
-API void fakeao_set_tint(float r, float g, float b, float amt) {
-  g_tr = r; g_tg = g; g_tb = b; g_tamt = amt;
+EXPORT void fakeao_set_enabled(int v) { g_enabled = (v != 0); }
+EXPORT void fakeao_set_intensity(float v) { g_intensity = v; }
+EXPORT void fakeao_set_radius(float v) { g_radius = v; }
+EXPORT void fakeao_set_grading(float contrast, float desat, float sharp) {
+    g_contrast = contrast;
+    g_desat = desat;
+    g_sharp = sharp;
+}
+EXPORT void fakeao_set_tint(float r, float g, float b) {
+    g_tintR = r;
+    g_tintG = g;
+    g_tintB = b;
 }
 
-// ================= Config .ini =================
-
-API int fakeao_load(const char* path) {
-  std::ifstream f(path);
-  if (!f) return 0;
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.empty() || line[0] == 0x23 || line[0] == 0x3b) continue;
-    auto eq = line.find(0x3d);
-    if (eq == std::string::npos) continue;
-    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-    float x = (float)atof(v.c_str());
-    if (k == "enabled") g_enabled = (int)x;
-    else if (k == "intensity") g_intensity = x;
-    else if (k == "radius") g_radius = x;
-    else if (k == "tint_r") g_tr = x;
-    else if (k == "tint_g") g_tg = x;
-    else if (k == "tint_b") g_tb = x;
-    else if (k == "tint_amount") g_tamt = x;
-  }
-  return 1;
+EXPORT int fakeao_load(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    int en = 1;
+    if (fscanf(f, "enabled=%d\nintensity=%f\nradius=%f\ncontrast=%f\ndesat=%f\nsharp=%f\ntint_r=%f\ntint_g=%f\ntint_b=%f",
+               &en, &g_intensity, &g_radius, &g_contrast, &g_desat, &g_sharp, &g_tintR, &g_tintG, &g_tintB) >= 1) {
+        g_enabled = (en != 0);
+    }
+    fclose(f);
+    return 1;
 }
 
-API int fakeao_save(const char* path) {
-  std::ofstream f(path);
-  if (!f) return 0;
-  f << "enabled=" << g_enabled.load() << "\n"
-    << "intensity=" << g_intensity.load() << "\n"
-    << "radius=" << g_radius.load() << "\n"
-    << "tint_r=" << g_tr.load() << "\n"
-    << "tint_g=" << g_tg.load() << "\n"
-    << "tint_b=" << g_tb.load() << "\n"
-    << "tint_amount=" << g_tamt.load() << "\n";
-  return 1;
+EXPORT int fakeao_save(const char* path) {
+    FILE* f = fopen(path, "w");
+    if (!f) return 0;
+    fprintf(f, "enabled=%d\nintensity=%.2f\nradius=%.2f\ncontrast=%.2f\ndesat=%.2f\nsharp=%.2f\ntint_r=%.2f\ntint_g=%.2f\ntint_b=%.2f\n",
+            g_enabled ? 1 : 0, g_intensity, g_radius, g_contrast, g_desat, g_sharp, g_tintR, g_tintG, g_tintB);
+    fclose(f);
+    return 1;
+}
+
 }
